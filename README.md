@@ -58,13 +58,14 @@ pandoc manuscript.md --citeproc -o manuscript.docx
 
 1. **Prior art.** A federated GEE was published by Jones, Sheehan, Gaye,
    Laflamme and Burton (*Stat* 2013;2:72-85, doi:10.1002/sta4.19) and
-   implemented as `ds.gee` in the early DataSHIELD packages. The manuscript is
-   positioned accordingly: its contributions are the bias-corrected sandwich
-   estimators from site messages, the case of a site as a cluster, the
-   disclosure analysis and the comparison with two-stage pooling. The full text
-   of Jones et al. is paywalled and was not read when the draft was written;
-   the Introduction carries a comment where its description must be confirmed,
-   and `paper/reference-check.md` lists what to check.
+   implemented as `ds.gee` in the early DataSHIELD packages. The paper has been
+   read in full and the manuscript credits it for the method, its assumption
+   and its remarks on disclosure. The contributions claimed here are the
+   bias-corrected sandwich estimators from site messages, the case of a site as
+   a cluster, the examination of what the messages disclose at small sites and
+   the comparison with two-stage pooling; none of them is in that paper. What
+   is said of `ds.gee` still rests on its source as shown by rdrr.io and should
+   be checked against the repositories (`paper/reference-check.md`, point 2).
 2. **References.** Every DOI resolves to the paper cited, but most papers were
    not opened for this draft. `paper/reference-check.md` says how each source
    was read and which sentences rest on a record or an abstract only.

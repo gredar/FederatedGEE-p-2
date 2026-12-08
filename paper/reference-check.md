@@ -19,6 +19,7 @@ the draft was prepared.
 
 ## How each source was read
 
+- **PDF**: the article itself was read in full.
 - **Text**: the full text was read through a fetch tool's account of the open
   full-text page (not the PDF itself); exact figures taken from it should be
   compared with the paper.
@@ -31,7 +32,7 @@ the draft was prepared.
 
 | Key | Source | Read | What the manuscript takes from it |
 |:--|:--|:--|:--|
-| `jones2013` | Jones et al., *Stat* 2013 | **Record — paywalled, no open copy (OpenAlex)** | That GEE can be fitted in DataSHIELD without pooling; the positioning of the whole paper (Sections 1, 2.3, 2.4, 6) |
+| `jones2013` | Jones et al., *Stat* 2013 | PDF (supplied by D. Gregori, 8 December 2026) | The federated GEE and its assumption; what the paper says on disclosure and on study-level meta-analysis; the positioning of the whole paper (Sections 1, 2.2, 2.3, 2.4, 3, 6) |
 | `sw_dsgee` | `ds.gee`, `alphaPhiDS`, `scoreVectDS`, `geehelper2` | Code | What the earlier implementation returns (score, information, sum of outer products), that it gives the uncorrected sandwich, builds explicit working correlation matrices and has no disclosure check in the server function (Sections 1, 2.4, 3, 6) |
 | `sw_dsbase` | dsBase reference manuals 5.0.0 and 6.3.5 | Code | That the GEE server functions were listed in 5.0.0 and that 6.3.5 has none (Sections 1, 6) |
 | `li2015` | Li and Redden, *Stat Med* 2015 | Text (PMC4268228) | The definitions of the KC, MD and FG estimators and of the leverage matrix, which equal those of equation (6); the $t$ reference with clusters minus parameters; the recommendation of FG when cluster sizes vary widely (Sections 1, 2.4, 6) |
@@ -59,12 +60,31 @@ the draft was prepared.
 
 ## Points the authors need to settle before submission
 
-1. **Jones et al. (2013) must be read in full.** The novelty claimed in the
-   Introduction depends on what that paper does not contain. Confirm that it has
-   no small-sample correction of the sandwich, no treatment of the site as the
-   cluster, no analysis of what the GEE messages disclose and no simulation
-   against two-stage pooling; and adjust Sections 1 and 6 if it has any of them.
-   The Introduction carries a comment at the place concerned.
+1. **Jones et al. (2013): read, positioning confirmed with two corrections.**
+   The paper assumes that all measurements of a cluster lie in one study and
+   shows that the Liang–Zeger algorithm then runs on study-level sums: the
+   Pearson-residual moments for the scale (divisor $N - p$) and for the
+   correlation parameters (exchangeable, AR(1), $m$-dependent, unstructured;
+   fixed and independent need none), the score, the information and the
+   middle term of the sandwich. One worked example: the Ohio wheeze data with a
+   simulated SNP, 537 children in three artificial studies (100, 150, 287),
+   logistic GEE with exchangeable correlation, identical to `gee` on the pooled
+   data to four decimal places. It contains no small-sample correction, no case
+   of a site as the cluster, no simulation and no comparison with study-level
+   meta-analysis beyond the remark that the two often agree. Two statements of
+   the first draft were wrong and have been changed:
+   - the nesting condition is not ours to make explicit: Jones et al. state it;
+   - disclosure is not untouched: Jones et al. say that each summary is
+     non-disclosing given a sufficient number of clusters (of participants, for
+     the sum of outer products), that highly parameterised models should be
+     prohibited and that restrictions on repeated calls are left to later work;
+     they expect that parties willing to share the summaries of a GLM will
+     share those of a GEE. The manuscript now reports this and presents its own
+     analysis as the examination of what happens below a "sufficient" number.
+
+   Two smaller differences are now stated: the algorithm as they describe it
+   takes two exchanges per iteration (moments, then score and information),
+   ours one; and their paper is the source of Proposition 1.
 2. **The description of `ds.gee`** rests on the public source as shown by
    rdrr.io. Check it against the repositories (`datashield/dsBetaTestClient`,
    `datashield/dsModellingClient`, and the server functions in dsBase 5.0.0),
