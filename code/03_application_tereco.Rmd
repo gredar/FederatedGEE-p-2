@@ -1,0 +1,351 @@
+---
+title: "Federated generalised estimating equations: the TERECO trial"
+subtitle: "Code file 3 of 3"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>")
+dir.create("../results", showWarnings = FALSE)
+library(geepack)
+library(geeM)
+## The functions of code file 1: its chunks, except those marked purl = FALSE
+## (the numerical checks), written to a temporary R script and sourced.
+extract_functions <- function(rmd) {
+  x <- readLines(rmd, encoding = "UTF-8")
+  start <- grep("^```\\{r", x); end <- grep("^```\\s*$", x)
+  code <- unlist(lapply(start, function(s)
+    if (!grepl("purl\\s*=\\s*FALSE", x[s])) x[(s + 1):(end[end > s][1] - 1)]))
+  out <- tempfile(fileext = ".R"); writeLines(code, out, useBytes = TRUE); out
+}
+source(extract_functions("01_federated_gee.Rmd"), encoding = "UTF-8")
+num <- list()                       # every number quoted in the paper
+```
+
+TERECO was a randomised trial of a six-week telerehabilitation programme
+against no active rehabilitation in survivors of COVID-19 discharged from three
+hospitals in China (Li et al., *Thorax* 2022;77:697–706). Its participant-level
+data are openly deposited (Dryad, doi:10.5061/dryad.59zw3r27n). The file used
+here is the copy distributed by the RCT-Bench collection, at a fixed commit.
+
+Each hospital plays the role of a site. The pooled file exists only because the
+data are public; it serves as the reference that a real network does not have.
+
+# Data
+
+```{r data}
+#' The TERECO file: read from data/ if present, otherwise downloaded from
+#' RCT-Bench at a fixed commit; the checksum identifies the bytes analysed.
+get_tereco <- function(dir = "../data") {
+  file <- file.path(dir, "trial14.csv")
+  if (!file.exists(file)) {
+    dir.create(dir, showWarnings = FALSE)
+    utils::download.file(paste0(
+      "https://raw.githubusercontent.com/BingkaiWang/RCT_Bench-main/",
+      "ed9ae1088ef9f823200f5b06a0f46678be16d180/cleaned_data/trial14.csv"),
+      file, mode = "wb", quiet = TRUE)
+  }
+  stopifnot(unname(tools::md5sum(file)) == "ee994c9ed90e8d0f47fcd647fa5814f9")
+  utils::read.csv(file, stringsAsFactors = FALSE)
+}
+wide <- get_tereco()
+wide$id <- seq_len(nrow(wide))      # the file has no participant identifier
+
+## One row per participant and scheduled visit. The outcome is the indicator of
+## a favourable mMRC dyspnoea outcome (no dyspnoea), assessed at 2, 4, 6 and
+## 28 weeks.
+weeks <- c(YS_dyspnea_2w = 2, YS_dyspnea_4w = 4, YS_dyspnea_6w = 6, YS_dyspnea_28w = 28)
+long <- do.call(rbind, lapply(names(weeks), function(v)
+  data.frame(id = wide$id, centre = wide$X_center_0w,
+             tereco = as.integer(wide$Treatment == "TERECO"),
+             week = weeks[[v]], dysfree = wide[[v]])))
+long <- long[order(long$id, long$week), ]
+long$visit <- factor(long$week, levels = weeks, labels = paste0("w", weeks))
+long$centre_f <- factor(long$centre)    # centre indicators, for the adjusted models
+obs <- long[!is.na(long$dysfree), ]
+
+## The file reproduces the percentages of the trial report (its Table 2):
+## favourable outcome in the control and TERECO arms at the four visits.
+crude <- 100 * with(obs, tapply(dysfree, list(tereco, week), mean))
+report <- rbind(c(45.0, 61.7, 61.7, 60.0), c(57.4, 66.7, 90.4, 72.0))
+stopifnot(max(abs(round(crude, 1) - report)) < 1e-9)
+knitr::kable(crude, digits = 1, caption = paste("Percentage free of dyspnoea",
+  "by arm (0 = control, 1 = TERECO) and week; identical to the trial report."))
+```
+
+```{r describe}
+per_patient <- aggregate(dysfree ~ id + centre + tereco, data = obs, FUN = length)
+centres <- do.call(rbind, lapply(split(per_patient, per_patient$centre), function(z)
+  data.frame(centre = z$centre[1], randomised = sum(wide$X_center_0w == z$centre[1]),
+             patients = nrow(z), control = sum(z$tereco == 0),
+             tereco = sum(z$tereco == 1), assessments = sum(z$dysfree),
+             four_visits = sum(z$dysfree == 4))))
+write.csv(centres, "../results/app_centres.csv", row.names = FALSE)
+knitr::kable(centres, row.names = FALSE, caption = paste("Participants with at",
+  "least one dyspnoea assessment, by centre."))
+num$n_file <- nrow(wide); num$n_patients <- nrow(per_patient); num$n_obs <- nrow(obs)
+num$n_no_assessment <- nrow(wide) - nrow(per_patient)
+num$n_four <- sum(per_patient$dysfree == 4)
+num$centre_patients <- centres$patients; num$centre_obs <- centres$assessments
+```
+
+# The federated fit and its references
+
+The marginal model has a common treatment effect over the four visits and one
+parameter per visit, on the logit scale; the patient is the cluster.
+
+```{r fit}
+sites <- split(long, long$centre)             # what each hospital holds
+names(sites) <- paste("centre", names(sites))
+f1 <- dysfree ~ tereco + visit
+fits <- lapply(c(independence = "independence", exchangeable = "exchangeable", ar1 = "ar1"),
+               function(cs) fedgee(sites, f1, "id", binomial(), cs, tol = 1e-10, keep = TRUE))
+stopifnot(all(vapply(fits, `[[`, logical(1), "converged")))
+fit <- fits$exchangeable                      # the primary analysis
+```
+
+```{r agreement}
+## Pooled references on the stacked file. geepack divides the moment sums by N
+## and by the number of pairs; geeM by N - p and pairs - p (df_adjust = TRUE).
+ref <- function(cs) {
+  out <- c(geepack_beta = NA, geepack_se = NA, geeM_beta = NA, geeM_se = NA)
+  if (cs != "ar1") {
+    g <- geeglm(f1, id = id, data = obs, family = binomial(), corstr = cs,
+                control = geese.control(epsilon = 1e-12, maxit = 200))
+    out[1:2] <- c(max(abs(coef(g) - fits[[cs]]$coefficients)),
+                  max(abs(sqrt(diag(g$geese$vbeta)) - fits[[cs]]$se[, "LZ"])))
+  }
+  fa <- fedgee(sites, f1, "id", binomial(), cs, df_adjust = TRUE, tol = 1e-10)
+  g <- geem(f1, id = id, data = obs, family = binomial(), corstr = cs,
+            tol = 1e-12, maxit = 200)
+  out[3:4] <- c(max(abs(g$beta - fa$coefficients)),
+                max(abs(sqrt(diag(as.matrix(g$var))) - fa$se[, "LZ"])))
+  out
+}
+agree <- t(sapply(names(fits), ref))
+write.csv(agree, "../results/app_agreement.csv")
+knitr::kable(agree, digits = 14, format.args = list(scientific = TRUE),
+  caption = paste("Largest absolute difference between the federated fit on",
+                  "three centres and the pooled fit on the stacked file."))
+stopifnot(max(agree, na.rm = TRUE) < 1e-8)
+num$agree_max <- max(agree, na.rm = TRUE)
+```
+
+```{r results-table}
+or_row <- function(ft, type, ref) {
+  t1 <- fg_table(ft, type, ref); r <- t1[t1$term == "tereco", ]
+  data.frame(working = ft$corstr, alpha = ft$alpha, variance = type, reference = ref,
+             log_or = r$estimate, se = r$se, or = exp(r$estimate),
+             lower = exp(r$lower), upper = exp(r$upper))
+}
+tab1 <- do.call(rbind, c(
+  lapply(fits, or_row, type = "LZ", ref = "z"),
+  lapply(c("MD", "KC", "FG"), function(v) or_row(fit, v, "t"))))
+tab1$naive_se <- c(vapply(fits, function(ft) ft$se["tereco", "naive"], 0), rep(NA, 3))
+write.csv(tab1, "../results/app_estimates.csv", row.names = FALSE)
+knitr::kable(tab1, digits = 3, row.names = FALSE, caption = paste(
+  "Odds ratio of being free of dyspnoea, TERECO against control, over weeks 2",
+  "to 28. LZ with the normal reference; MD, KC and FG with a t reference on",
+  fit$df, "degrees of freedom (exchangeable fit)."))
+## Table 4 of the paper.
+ci <- function(lo, hi) sprintf("%.2f to %.2f", lo, hi)
+table4 <- data.frame(
+  Working = tab1$working, alpha = ifelse(is.na(tab1$alpha), "", sprintf("%.3f", tab1$alpha)),
+  Variance = tab1$variance, Reference = ifelse(tab1$reference == "z", "normal", "t"),
+  logOR = sprintf("%.3f", tab1$log_or), SE = sprintf("%.3f", tab1$se),
+  OR = sprintf("%.2f", tab1$or), CI = ci(tab1$lower, tab1$upper))
+writeLines(knitr::kable(table4, format = "pipe", row.names = FALSE,
+  col.names = c("Working correlation", "Estimated correlation", "Covariance estimator",
+                "Reference", "Log odds ratio", "SE", "Odds ratio", "95% interval")),
+  "../results/table4_tereco.md")
+num$m <- fit$m; num$p <- fit$p; num$df <- fit$df
+num$alpha <- vapply(fits, function(ft) ft$alpha, 0)
+num$phi_exch <- fit$phi
+num$coef_exch <- fit$coefficients; num$se_exch <- fit$se
+num$md_inflation <- unname(fit$se["tereco", "MD"] / fit$se["tereco", "LZ"])
+```
+
+Randomisation was stratified by hospital, and the trial report adjusts for
+centre. In a federation the centre indicators are covariates like any other;
+their levels are part of what the sites agree on before the first round.
+
+```{r centre-adjusted}
+f1c <- dysfree ~ tereco + visit + centre_f
+fit_c <- fedgee(sites, f1c, "id", binomial(), "exchangeable", tol = 1e-10)
+stopifnot(fit_c$converged)
+g_c <- geeglm(f1c, id = id, data = obs, family = binomial(), corstr = "exchangeable",
+              control = geese.control(epsilon = 1e-12, maxit = 200))
+stopifnot(max(abs(coef(g_c) - fit_c$coefficients)) < 1e-8,
+          max(abs(sqrt(diag(g_c$geese$vbeta)) - fit_c$se[, "LZ"])) < 1e-8)
+adj <- rbind(or_row(fit_c, "LZ", "z"), or_row(fit_c, "MD", "t"))
+write.csv(adj, "../results/app_estimates_centre_adjusted.csv", row.names = FALSE)
+knitr::kable(adj, digits = 3, row.names = FALSE, caption = paste(
+  "Centre-adjusted odds ratio (exchangeable working correlation,", fit_c$p,
+  "coefficients)."))
+num$adj <- adj; num$adj_p <- fit_c$p
+num$adj_md_inflation <- unname(fit_c$se["tereco", "MD"] / fit_c$se["tereco", "LZ"])
+```
+
+# What travelled
+
+```{r travel}
+travel <- do.call(rbind, lapply(names(fits), function(cs) {
+  tr <- fits[[cs]]$travel
+  a <- aggregate(cbind(rounds = 1, up = up_per_site, down = down) ~ stage, data = tr, FUN = sum)
+  a$working <- cs; a[match(c("counts", "start", "GLM", "GEE", "final"), a$stage, nomatch = 0), ]
+}))
+travel <- travel[, c("working", "stage", "rounds", "up", "down")]
+write.csv(travel, "../results/app_travel.csv", row.names = FALSE)
+knitr::kable(travel, row.names = FALSE, caption = paste("Exchanges by stage:",
+  "number of rounds, numbers sent by each centre (up) and numbers broadcast",
+  "by the coordinator (down)."))
+## Table 5 of the paper: rounds and numbers sent by each centre, by stage.
+stages <- c("counts", "start", "GLM", "GEE", "final")
+cell <- function(cs, st) {
+  r <- travel[travel$working == cs & travel$stage == st, ]
+  if (nrow(r)) sprintf("%d / %d / %d", r$rounds, r$up, r$down) else "none"
+}
+table5 <- data.frame(
+  Stage = c("Counts", "Start", "Iterations, correlation held at zero",
+            "Iterations, correlation estimated", "Final round", "Total"),
+  sapply(names(fits), function(cs) c(vapply(stages, function(st) cell(cs, st), ""),
+    sprintf("%d / %d / %d", fits[[cs]]$rounds, fits[[cs]]$up_total_per_site,
+            fits[[cs]]$down_total))))
+writeLines(knitr::kable(table5, format = "pipe", row.names = FALSE,
+  col.names = c("Stage", "Independence", "Exchangeable", "AR(1)")),
+  "../results/table5_tereco_travel.md")
+num$rounds <- vapply(fits, `[[`, 0, "rounds")
+num$up <- vapply(fits, `[[`, 0, "up_total_per_site")
+num$down <- vapply(fits, `[[`, 0, "down_total")
+num$up_per_patient_c1 <- fit$up_total_per_site / centres$patients[1]
+num$up_per_patient_c3 <- fit$up_total_per_site / centres$patients[3]
+```
+
+# The two-stage alternative
+
+```{r two-stage-app}
+st <- site_gee_fits(sites, f1, "id", binomial(), "exchangeable", term = "tereco")
+ts <- rbind(LZ = iv_pool(st$est, st$se_LZ), MD = iv_pool(st$est, st$se_MD))
+## One-stage fit on the centres that the two-stage analysis could use.
+usable <- is.finite(st$est)
+fit_23 <- fedgee(sites[usable], f1, "id", binomial(), "exchangeable", tol = 1e-10)
+cmp <- rbind(
+  "One-stage, three centres" = c(fit$coefficients[["tereco"]], fit$se["tereco", c("LZ", "MD")], fit$m),
+  "One-stage, centres 2 and 3" = c(fit_23$coefficients[["tereco"]], fit_23$se["tereco", c("LZ", "MD")], fit_23$m),
+  "Two-stage, centres 2 and 3" = c(ts["LZ", "estimate"], ts["LZ", "se"], ts["MD", "se"], sum(st$m[usable])))
+colnames(cmp) <- c("log_or", "se_LZ", "se_MD", "patients")
+write.csv(cbind(st, centre = names(sites)), "../results/app_site_fits.csv", row.names = FALSE)
+write.csv(cmp, "../results/app_two_stage.csv")
+knitr::kable(st, digits = 3, caption = "First stage: the GEE fitted at each centre alone.")
+knitr::kable(cmp, digits = 3, caption = "Treatment log odds ratio by route.")
+num$site_fits <- st; num$two_stage <- cmp
+## Centre 1 alone: the estimating equations have no finite solution; the
+## logistic fit drifts towards infinite coefficients (separation).
+g1 <- suppressWarnings(glm(f1, data = sites[[1]], family = binomial()))
+num$c1_separation <- max(abs(coef(g1))) > 10
+num$c1_separation
+```
+
+# What the messages of a small centre reveal
+
+Centre 1 holds five patients. Three of its messages are examined.
+
+```{r disclosure}
+c1 <- fg_design(sites[[1]], f1, "id")
+
+## (a) Counts. The number of patients, of assessments and of within-patient
+## pairs fix the sum and the sum of squares of the numbers of visits; with five
+## patients and at most four visits one set of visit counts is compatible.
+cnt <- fg_site_counts(c1, "exchangeable")
+cand <- expand.grid(rep(list(1:4), cnt[["m"]]))
+cand <- unique(t(apply(cand, 1, sort)))
+match_counts <- cand[rowSums(cand) == cnt[["N"]] &
+                     rowSums(cand * (cand - 1) / 2) == cnt[["pairs"]], , drop = FALSE]
+num$c1_counts <- cnt
+num$c1_visit_patterns_compatible <- nrow(match_counts)
+num$c1_pattern_recovered <- nrow(match_counts) == 1 &&
+  all(match_counts[1, ] == sort(c1$n_i))
+
+## (b) The start message. With a binary outcome, glm()'s starting values give
+## every observation the same weight, so X'WX is proportional to X'X and X'Wz to
+## the sums of (2y - 1) over the design columns: the numbers of assessments, and
+## of favourable assessments, by arm and by visit.
+ini <- fg_site_init(c1, binomial())
+w0 <- 0.25 * 0.75; z0 <- log(3) + 0.25 / w0
+XtX <- ini$XWX / w0                       # counts of assessments
+fav <- (ini$XWz / (w0 * z0) + diag(XtX)) / 2   # counts of favourable assessments
+truth_n   <- colSums(c1$X)
+truth_fav <- drop(crossprod(c1$X, c1$y))
+num$c1_start_recovers_counts <- isTRUE(all.equal(unname(diag(XtX)), unname(truth_n))) &&
+  isTRUE(all.equal(unname(fav), unname(truth_fav)))
+num$c1_control_patients <- sum(tapply(sites[[1]]$tereco, sites[[1]]$id, max) == 0)
+
+## (c) The final message. A centre's meat is a sum of as many outer products as
+## it has patients, so its rank is at most that number.
+fin <- fit$messages$final[[1]]
+num$c1_meat_rank <- qr(fin$LZ)$rank
+num$few_clusters <- fit$few_clusters
+unlist(num[c("c1_visit_patterns_compatible", "c1_pattern_recovered",
+             "c1_start_recovers_counts", "c1_control_patients", "c1_meat_rank")])
+```
+
+The counts and sums recovered above are not printed: the trial data are public,
+but a report on a real network would not show them.
+
+The coordinator uses the centres' replies only through their sums. The same
+fit with every reply hidden by pairwise masks:
+
+```{r masked}
+set.seed(1)
+fit_masked <- fedgee(sites, f1, "id", binomial(), "exchangeable", tol = 1e-8,
+                     sum_fun = fg_masked_sum)
+num$masked_diff <- max(abs(fit_masked$coefficients - fit$coefficients),
+                       abs(fit_masked$se - fit$se))
+num$masked_diff
+stopifnot(fit_masked$converged, num$masked_diff < 1e-6)
+```
+
+# Visit-specific risk ratios
+
+The trial report gives a risk ratio at each visit. The corresponding marginal
+model has one treatment effect per visit on the log scale; it is fitted with
+the Poisson variance function on the 0/1 outcome (modified Poisson regression)
+and the independence working correlation, so that the estimates are the ratios
+of the observed proportions and only the standard errors use the clustering.
+
+```{r risk-ratios}
+long$w <- long$visit
+sites2 <- split(long, long$centre)
+rr_fit <- function(f) {
+  r <- fedgee(sites2, f, "id", poisson(), "independence", tol = 1e-10)
+  stopifnot(r$converged)
+  t2 <- fg_table(r, "LZ", "z"); t2 <- t2[grepl("tereco", t2$term), ]
+  list(fit = r, est = exp(t2$estimate), lower = exp(t2$lower), upper = exp(t2$upper))
+}
+rr  <- rr_fit(dysfree ~ 0 + w + w:tereco)               # unadjusted
+rrc <- rr_fit(dysfree ~ 0 + w + w:tereco + centre_f)    # adjusted for centre
+tab2 <- data.frame(week = weeks, rr = rr$est, lower = rr$lower, upper = rr$upper,
+                   rr_adj = rrc$est, lower_adj = rrc$lower, upper_adj = rrc$upper,
+                   reported = c("1.27 (0.88 to 1.82)", "1.08 (0.82 to 1.42)",
+                                "1.46 (1.17 to 1.82)", "1.22 (0.92 to 1.61)"))
+write.csv(tab2, "../results/app_risk_ratios.csv", row.names = FALSE)
+knitr::kable(tab2, digits = 2, row.names = FALSE, caption = paste(
+  "Risk ratio of a favourable dyspnoea outcome, TERECO against control:",
+  "federated modified Poisson GEE, unadjusted and adjusted for centre, and the",
+  "centre-adjusted estimates of the trial report."))
+stopifnot(max(abs(tab2$rr - crude[2, ] / crude[1, ])) < 1e-6)
+num$rr <- tab2; num$rr_p <- rr$fit$p; num$rr_adj_p <- rrc$fit$p
+num$rr_few <- rr$fit$few_clusters
+```
+
+The trial's model also carried an offset (the logarithm of the number of valid
+observations up to each time point), which is not reproduced here.
+
+```{r save}
+saveRDS(num, "../results/app_numbers.rds")
+sessionInfo()
+```

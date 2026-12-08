@@ -1,0 +1,10 @@
+# Trial data: obtained from the source, not redistributed here (see data/README.md)
+data/trial14.csv
+data/trial14_dictionary.csv
+
+# R and knitr working files
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/

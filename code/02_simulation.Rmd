@@ -1,0 +1,549 @@
+---
+title: "Federated generalised estimating equations: simulation study"
+subtitle: "Code file 2 of 3"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+params:
+  rerun: false      # TRUE: run the simulations again; FALSE: read results/sim_*.rds if present
+  n_rep: 2000       # replicates per scenario
+  cores: 2          # worker processes
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>")
+dir.create("../results", showWarnings = FALSE)
+library(ggplot2)
+library(patchwork)
+## The functions of code file 1: its chunks, except those marked purl = FALSE
+## (the numerical checks), written to a temporary R script and sourced.
+extract_functions <- function(rmd) {
+  x <- readLines(rmd, encoding = "UTF-8")
+  start <- grep("^```\\{r", x); end <- grep("^```\\s*$", x)
+  code <- unlist(lapply(start, function(s)
+    if (!grepl("purl\\s*=\\s*FALSE", x[s])) x[(s + 1):(end[end > s][1] - 1)]))
+  out <- tempfile(fileext = ".R"); writeLines(code, out, useBytes = TRUE); out
+}
+fun_file <- extract_functions("01_federated_gee.Rmd")
+source(fun_file, encoding = "UTF-8")
+```
+
+Two questions are put to simulated networks whose truth is known.
+
+- **Study A** (clusters nested in sites): patients with repeated binary
+  measurements, held by five sites. Does the one-stage federated analysis
+  reproduce the pooled analysis, and what does the two-stage alternative, a
+  GEE at each site followed by inverse-variance pooling, lose when sites are
+  small?
+- **Study B** (a site is a cluster): few sites, each one cluster. How do the
+  sandwich estimators computed from site messages behave, for a covariate that
+  varies within sites and for one that is constant within sites?
+
+Both studies generate binary outcomes whose marginal means follow the fitted
+logistic model exactly: a latent Gaussian vector with the required within-cluster
+correlation is thresholded at the marginal probabilities.
+
+Each replicate sets its own seed, so the results do not depend on the number of
+worker processes.
+
+```{r helpers}
+#' Run FUN over X on `cores` worker processes (PSOCK, so that it also works on
+#' Windows). The workers source the functions of code file 1.
+run_parallel <- function(X, FUN, cores, export, ...) {
+  if (cores <= 1) return(lapply(X, FUN, ...))
+  cl <- parallel::makeCluster(cores)
+  on.exit(parallel::stopCluster(cl))
+  parallel::clusterExport(cl, c("fun_file", export), envir = knitr::knit_global())
+  parallel::clusterEvalQ(cl, { source(fun_file, encoding = "UTF-8"); library(geepack) })
+  parallel::parLapplyLB(cl, X, FUN, ...)
+}
+covers <- function(est, se, truth, q) abs(est - truth) <= q * se
+```
+
+# Study A: clusters nested in sites
+
+## Design
+
+- Five sites hold $m$ = 40, 80, 160 or 320 patients in all, either in equal
+  parts or in the proportions 40%, 30%, 15%, 10% and 5%, so that the smallest
+  site has 2, 4, 8 or 16 patients.
+- Treatment is allocated 1:1 within each site.
+- Each patient has four scheduled visits, $t$ = 0, 1, 2, 3; each visit after the
+  first is missing completely at random with probability 0.1.
+- $\operatorname{logit} \Pr(Y_{ij} = 1) = \beta_0 + \beta_1\,\text{treatment}_i + \beta_2\, t_j$
+  with $(\beta_0, \beta_1, \beta_2) = (-0.5, 0.7, 0.2)$; the latent correlation
+  within a patient is 0.5. The sites do not differ, so one-stage and two-stage
+  analyses estimate the same $\beta_1$.
+- Fitted model: the same logistic mean model, exchangeable working correlation,
+  patients as clusters.
+
+Methods compared for $\beta_1$:
+
+1. one-stage federated GEE, with the Liang–Zeger (LZ) sandwich and a normal
+   reference, and with the Mancl–DeRouen (MD), Kauermann–Carroll (KC) and
+   Fay–Graubard (FG) corrections and a $t$ reference on $m - p$ degrees of
+   freedom;
+2. two-stage: the GEE fitted at each site, then inverse-variance pooling of the
+   site estimates, with LZ or with MD standard errors at the sites. A site whose
+   fit fails (error, no convergence, or an estimate beyond ±10) is left out.
+
+For every replicate the one-stage fit is also compared with `geepack::geeglm()`
+on the stacked data.
+
+```{r study-a-functions}
+gen_long <- function(m_k, beta = c(-0.5, 0.7, 0.2), r = 0.5, n = 4, p_miss = 0.1) {
+  K <- length(m_k); m <- sum(m_k)
+  site <- rep(seq_len(K), m_k)
+  trt  <- unlist(lapply(m_k, function(mk) sample(rep(0:1, length.out = mk))))
+  d <- data.frame(id = rep(seq_len(m), each = n), site = rep(site, each = n),
+                  trt = rep(trt, each = n), t = rep(seq_len(n) - 1, m))
+  z <- sqrt(r) * rep(rnorm(m), each = n) + sqrt(1 - r) * rnorm(m * n)
+  d$y <- as.integer(pnorm(z) < plogis(beta[1] + beta[2] * d$trt + beta[3] * d$t))
+  d[d$t == 0 | runif(nrow(d)) > p_miss, ]
+}
+
+one_long <- function(job) {
+  set.seed(job$seed)
+  d <- gen_long(job$m_k[[1]])
+  sites <- split(d, d$site)
+  f <- y ~ trt + t
+  out <- c(scenario = job$scenario, rep = job$rep, conv = 0, est = NA, LZ = NA,
+           MD = NA, KC = NA, FG = NA, alpha = NA, rounds = NA, d_beta = NA,
+           d_se = NA, ts_est_LZ = NA, ts_se_LZ = NA, ts_k_LZ = NA,
+           ts_est_MD = NA, ts_se_MD = NA, ts_k_MD = NA)
+  fit <- tryCatch(suppressWarnings(
+    fedgee(sites, f, "id", binomial(), "exchangeable", tol = 1e-8,
+           check_nesting = FALSE)), error = function(e) NULL)
+  if (!is.null(fit) && fit$converged) {
+    out[c("conv", "est", "alpha", "rounds")] <-
+      c(1, fit$coefficients[["trt"]], fit$alpha, fit$rounds)
+    out[c("LZ", "MD", "KC", "FG")] <- fit$se["trt", c("LZ", "MD", "KC", "FG")]
+    gp <- tryCatch(suppressWarnings(geepack::geeglm(
+      f, id = id, data = d, family = binomial(), corstr = "exchangeable",
+      control = geepack::geese.control(epsilon = 1e-10, maxit = 200))),
+      error = function(e) NULL)
+    if (!is.null(gp)) {
+      out["d_beta"] <- max(abs(coef(gp) - fit$coefficients))
+      out["d_se"]   <- max(abs(sqrt(diag(gp$geese$vbeta)) - fit$se[, "LZ"]))
+    }
+  }
+  st <- site_gee_fits(sites, f, "id", binomial(), "exchangeable", term = "trt")
+  for (v in c("LZ", "MD")) {
+    pl <- iv_pool(st$est, st[[paste0("se_", v)]])
+    out[paste0(c("ts_est_", "ts_se_", "ts_k_"), v)] <- pl[c("estimate", "se", "k")]
+  }
+  out
+}
+```
+
+```{r study-a-run}
+beta1 <- 0.7; p_a <- 3
+scen_a <- expand.grid(m = c(40, 80, 160, 320), sites = c("equal", "unequal"),
+                      stringsAsFactors = FALSE)
+scen_a$scenario <- seq_len(nrow(scen_a))
+shares <- list(equal = rep(0.2, 5), unequal = c(0.40, 0.30, 0.15, 0.10, 0.05))
+scen_a$m_k <- lapply(seq_len(nrow(scen_a)), function(i)
+  round(scen_a$m[i] * shares[[scen_a$sites[i]]]))
+file_a <- "../results/sim_study_a.rds"
+if (params$rerun || !file.exists(file_a)) {
+  jobs <- unlist(lapply(seq_len(nrow(scen_a)), function(i)
+    lapply(seq_len(params$n_rep), function(r)
+      list(scenario = i, rep = r, seed = 20260000 + 100000 * i + r,
+           m_k = scen_a$m_k[i]))), recursive = FALSE)
+  res_a <- do.call(rbind, run_parallel(jobs, one_long, params$cores,
+                                       export = c("gen_long", "one_long")))
+  res_a <- as.data.frame(res_a)
+  saveRDS(res_a, file_a)
+}
+res_a <- readRDS(file_a)
+n_rep_a <- max(res_a$rep)
+```
+
+## Results
+
+```{r study-a-summary}
+perf <- function(est, se, truth, q) {
+  ok <- is.finite(est) & is.finite(se)
+  c(n = sum(ok), bias = mean(est[ok] - truth), emp_sd = stats::sd(est[ok]),
+    mean_se = mean(se[ok]), coverage = mean(covers(est[ok], se[ok], truth, q[ok])))
+}
+sum_a <- do.call(rbind, lapply(seq_len(nrow(scen_a)), function(i) {
+  r <- res_a[res_a$scenario == i, ]
+  m <- scen_a$m[i]; qz <- rep(qnorm(0.975), nrow(r)); qt <- rep(qt(0.975, m - p_a), nrow(r))
+  rows <- rbind(
+    "One-stage, LZ"  = perf(r$est, r$LZ, beta1, qz),
+    "One-stage, MD"  = perf(r$est, r$MD, beta1, qt),
+    "One-stage, KC"  = perf(r$est, r$KC, beta1, qt),
+    "One-stage, FG"  = perf(r$est, r$FG, beta1, qt),
+    "Two-stage, LZ"  = perf(r$ts_est_LZ, r$ts_se_LZ, beta1, qz),
+    "Two-stage, MD"  = perf(r$ts_est_MD, r$ts_se_MD, beta1, qz))
+  data.frame(m = m, sites = scen_a$sites[i],
+             smallest_site = min(scen_a$m_k[[i]]), method = rownames(rows),
+             rows, se_ratio = rows[, "mean_se"] / rows[, "emp_sd"],
+             sites_pooled = c(rep(5, 4), mean(r$ts_k_LZ, na.rm = TRUE),
+                              mean(r$ts_k_MD, na.rm = TRUE)),
+             row.names = NULL)
+}))
+sum_a$rel_bias <- 100 * sum_a$bias / beta1
+write.csv(sum_a, "../results/sim_study_a_summary.csv", row.names = FALSE)
+
+agree_a <- aggregate(cbind(d_beta, d_se, conv) ~ scenario, data = res_a,
+                     FUN = function(x) max(x, na.rm = TRUE), na.action = na.pass)
+agree_a <- cbind(scen_a[agree_a$scenario, c("m", "sites")],
+                 converged = tapply(res_a$conv, res_a$scenario, mean),
+                 max_diff_beta = agree_a$d_beta, max_diff_se = agree_a$d_se,
+                 mean_rounds = tapply(res_a$rounds, res_a$scenario, mean, na.rm = TRUE))
+write.csv(agree_a, "../results/sim_study_a_agreement.csv", row.names = FALSE)
+knitr::kable(agree_a, digits = c(0, 0, 4, 10, 10, 1), row.names = FALSE,
+  caption = paste("Study A. One-stage federated fit against geepack on the",
+                  "stacked data: share of replicates converged, largest absolute",
+                  "difference in any coefficient and in any LZ standard error,",
+                  "and mean number of exchanges."))
+knitr::kable(sum_a[, c("m", "sites", "smallest_site", "method", "n", "rel_bias",
+                       "emp_sd", "se_ratio", "coverage", "sites_pooled")],
+  digits = c(0, 0, 0, 0, 0, 1, 3, 2, 3, 2), row.names = FALSE,
+  caption = paste("Study A, treatment log odds ratio (true value 0.7),",
+                  n_rep_a, "replicates per row. rel_bias: bias as a percentage",
+                  "of the true value; se_ratio: mean standard error over",
+                  "empirical standard deviation; coverage of the nominal 95%",
+                  "interval; sites_pooled: mean number of sites that entered",
+                  "the pooled estimate."))
+```
+
+```{r study-a-table}
+## Table 2 of the paper.
+g <- function(method, col) sum_a[sum_a$method == method, col]
+table2 <- data.frame(
+  Sites = g("One-stage, LZ", "sites"), m = g("One-stage, LZ", "m"),
+  Smallest = g("One-stage, LZ", "smallest_site"),
+  os_bias = g("One-stage, LZ", "rel_bias"), os_sd = g("One-stage, LZ", "emp_sd"),
+  os_lz = 100 * g("One-stage, LZ", "coverage"), os_md = 100 * g("One-stage, MD", "coverage"),
+  ts_k = g("Two-stage, LZ", "sites_pooled"),
+  ts_lz_bias = g("Two-stage, LZ", "rel_bias"), ts_lz_sd = g("Two-stage, LZ", "emp_sd"),
+  ts_lz = 100 * g("Two-stage, LZ", "coverage"),
+  ts_md_bias = g("Two-stage, MD", "rel_bias"), ts_md_sd = g("Two-stage, MD", "emp_sd"),
+  ts_md = 100 * g("Two-stage, MD", "coverage"))
+writeLines(knitr::kable(table2, format = "pipe", row.names = FALSE,
+  digits = c(0, 0, 0, 1, 3, 1, 1, 2, 1, 3, 1, 1, 3, 1),
+  col.names = c("Sites", "Patients", "Smallest site", "Bias (%)", "SD", "Coverage LZ (%)",
+                "Coverage MD (%)", "Sites pooled", "Bias (%)", "SD", "Coverage (%)",
+                "Bias (%)", "SD", "Coverage (%)")), "../results/table2_study_a.md")
+```
+
+The comparisons quoted in the text of the paper: the variance of the two-stage
+estimator relative to the one-stage estimator, the mean difference between the
+two estimates on the same data sets with its Monte Carlo standard error, the
+Monte Carlo standard error of the relative bias, and the correlation between
+two outcomes of a patient that the latent correlation implies.
+
+```{r study-a-paired}
+paired_a <- do.call(rbind, lapply(seq_len(nrow(scen_a)), function(i) {
+  r <- res_a[res_a$scenario == i, ]
+  one <- function(v) {
+    ts <- r[[paste0("ts_est_", v)]]; d <- (ts - r$est)[is.finite(ts)]
+    c(var_ratio = stats::var(ts, na.rm = TRUE) / stats::var(r$est),
+      diff = mean(d), diff_mcse = stats::sd(d) / sqrt(length(d)))
+  }
+  data.frame(m = scen_a$m[i], sites = scen_a$sites[i], site_se = c("LZ", "MD"),
+             rbind(one("LZ"), one("MD")),
+             mcse_rel_bias = 100 * stats::sd(r$est) / sqrt(nrow(r)) / beta1)
+}))
+write.csv(paired_a, "../results/sim_study_a_paired.csv", row.names = FALSE)
+knitr::kable(paired_a, digits = c(0, 0, 0, 2, 4, 4, 1), row.names = FALSE,
+  caption = paste("Study A. Two-stage against one-stage on the same data sets:",
+                  "ratio of variances, mean difference of the estimates and its",
+                  "Monte Carlo standard error; last column, Monte Carlo standard",
+                  "error of the relative bias of the one-stage estimate (%)."))
+
+#' Correlation of two binary outcomes with means p1 and p2 obtained by
+#' thresholding Gaussian variables with correlation rho.
+bin_cor <- function(p1, p2, rho) {
+  f <- function(z) stats::pnorm((stats::qnorm(p1) - sqrt(rho) * z) / sqrt(1 - rho)) *
+                   stats::pnorm((stats::qnorm(p2) - sqrt(rho) * z) / sqrt(1 - rho)) *
+                   stats::dnorm(z)
+  (stats::integrate(f, -8, 8)$value - p1 * p2) / sqrt(p1 * (1 - p1) * p2 * (1 - p2))
+}
+ba <- eval(formals(gen_long)$beta); ra <- formals(gen_long)$r
+mu_a <- stats::plogis(outer(ba[1] + ba[2] * 0:1, ba[3] * 0:3, "+"))   # arm by visit
+cor_a <- unlist(lapply(1:2, function(a) combn(4, 2, function(jl)
+  bin_cor(mu_a[a, jl[1]], mu_a[a, jl[2]], ra))))
+design_a <- c(latent = ra, binary_min = min(cor_a), binary_max = max(cor_a),
+              binary_mean = mean(cor_a))
+round(design_a, 3)
+```
+
+```{r figure-style}
+## Figure style: full page width (183 mm), text sizes 9 / 8 / 7 pt, open frame.
+theme_paper <- function() {
+  theme_classic(base_size = 9) +
+    theme(axis.title = element_text(size = 9), axis.text = element_text(size = 7, colour = "black"),
+          strip.text = element_text(size = 9, hjust = 0), strip.background = element_blank(),
+          legend.text = element_text(size = 8), legend.title = element_blank(),
+          legend.key.height = unit(10, "pt"), legend.position = "bottom",
+          plot.title = element_text(size = 9, hjust = 0), plot.tag = element_text(size = 10, face = "bold"),
+          axis.line = element_line(linewidth = 0.4), axis.ticks = element_line(linewidth = 0.4),
+          panel.spacing = unit(14, "pt"))
+}
+## Hue = route (one-stage: blue; two-stage: orange); shade and marker = variance
+## estimator (Okabe-Ito colours, distinguishable in deuteranopia).
+cols_a <- c("One-stage, LZ" = "#0072B2", "One-stage, MD" = "#56B4E9",
+            "Two-stage, LZ" = "#D55E00", "Two-stage, MD" = "#E69F00")
+shps_a <- c("One-stage, LZ" = 16, "One-stage, MD" = 1,
+            "Two-stage, LZ" = 17, "Two-stage, MD" = 2)
+```
+
+```{r study-a-figure, fig.width = 7.2, fig.height = 4.6, dpi = 150}
+fa <- sum_a[sum_a$method %in% names(cols_a), ]
+fa$sites <- factor(fa$sites, c("equal", "unequal"),
+                   c("Five sites of equal size", "Five sites of unequal size (40% to 5%)"))
+mc <- 1.96 * sqrt(0.95 * 0.05 / n_rep_a)          # Monte Carlo band around 95%
+base <- function(y, lab) ggplot(fa, aes(m, .data[[y]], colour = method, shape = method)) +
+  facet_wrap(~ sites, nrow = 1) + geom_line(linewidth = 0.5) + geom_point(size = 1.8) +
+  scale_x_log10(breaks = c(40, 80, 160, 320)) +
+  scale_colour_manual(values = cols_a) + scale_shape_manual(values = shps_a) +
+  labs(x = "Patients (clusters) in the network", y = lab) + theme_paper()
+pa1 <- base("rel_bias", "Bias of the treatment\nlog odds ratio (% of true value)") +
+  geom_hline(yintercept = 0, linewidth = 0.3, colour = "grey40") +
+  theme(axis.title.x = element_blank(), axis.text.x = element_blank())
+## The two one-stage series share one point estimate: panel a draws it once.
+pa1$data <- fa[fa$method != "One-stage, MD", ]
+pa1 <- pa1 + guides(colour = "none", shape = "none")   # one legend, from panel b
+pa2 <- base("coverage", "Coverage of the\n95% interval") +
+  annotate("rect", xmin = 0, xmax = Inf, ymin = 0.95 - mc, ymax = 0.95 + mc,
+           fill = "grey85", alpha = 0.6) +
+  geom_hline(yintercept = 0.95, linewidth = 0.3, colour = "grey40") +
+  theme(strip.text = element_blank())
+pa1$layers <- pa1$layers[c(3, 1, 2)]              # reference lines under the data
+pa2$layers <- pa2$layers[c(3, 4, 1, 2)]
+fig_a <- pa1 / pa2 + plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "a") & theme(legend.position = "bottom")
+ggsave("../results/fig_study_a.png", fig_a, width = 7.2, height = 4.6, dpi = 400)
+fig_a
+```
+
+# Study B: a site is a cluster
+
+## Design
+
+- $K$ = 6, 12 or 24 sites of 50, 75, 100, 150, 200 and 300 patients (repeated
+  two and four times for 12 and 24 sites).
+- Two covariates: a treatment allocated 1:1 to patients within each site, and a
+  binary site characteristic shared by all patients of a site, assigned at
+  random to half of the sites.
+- $\operatorname{logit} \Pr(Y_{kj} = 1) = -1 + 0.4\,\text{treatment}_{kj} + 0.4\,\text{site characteristic}_k$;
+  latent correlation within a site 0.05.
+- Fitted model: the same logistic mean model with the site as cluster, under
+  independence (primary) and under the exchangeable structure.
+
+The two-stage route cannot estimate the coefficient of the site characteristic,
+which is constant within every site. For the treatment it is shown for
+reference: a logistic regression at each site, pooled by inverse variance.
+
+```{r study-b-functions}
+gen_site <- function(K, base = c(50, 75, 100, 150, 200, 300),
+                     beta = c(-1, 0.4, 0.4), r = 0.05) {
+  n_k  <- rep(base, length.out = K)
+  w    <- sample(rep(0:1, length.out = K))
+  site <- rep(seq_len(K), n_k)
+  trt  <- unlist(lapply(n_k, function(n) sample(rep(0:1, length.out = n))))
+  z    <- sqrt(r) * rnorm(K)[site] + sqrt(1 - r) * rnorm(length(site))
+  data.frame(site = site, trt = trt, w = w[site],
+             y = as.integer(pnorm(z) < plogis(beta[1] + beta[2] * trt + beta[3] * w[site])))
+}
+
+one_site <- function(job) {
+  set.seed(job$seed)
+  d <- gen_site(job$K)
+  sites <- split(d, d$site)
+  f <- y ~ trt + w
+  types <- c("LZ", "MD", "KC", "FG")
+  nm <- c(outer(c("est", types), c("trt", "w"), paste, sep = "_"))
+  out <- c(K = job$K, rep = job$rep,
+           setNames(rep(NA_real_, 2 * length(nm) + 5),
+                    c(paste0("ind_", nm), paste0("exc_", nm), "exc_conv",
+                      "exc_alpha", "ts_est", "ts_se", "ts_k")))
+  for (cs in c("independence", "exchangeable")) {
+    fit <- tryCatch(suppressWarnings(
+      fedgee(sites, f, "site", binomial(), cs, tol = 1e-8, check_nesting = FALSE)),
+      error = function(e) NULL)
+    ok <- !is.null(fit) && fit$converged
+    pre <- if (cs == "independence") "ind_" else "exc_"
+    if (cs == "exchangeable") out["exc_conv"] <- as.numeric(ok)
+    if (ok) {
+      for (v in c("trt", "w")) {
+        out[paste0(pre, "est_", v)] <- fit$coefficients[[v]]
+        out[paste0(pre, types, "_", v)] <- fit$se[v, types]
+      }
+      if (cs == "exchangeable") out["exc_alpha"] <- fit$alpha
+    }
+  }
+  st <- t(vapply(sites, function(s) {             # two-stage, treatment only
+    g <- stats::glm.fit(cbind(1, s$trt), s$y, family = binomial())
+    se <- sqrt(diag(chol2inv(qr.R(g$qr))))[2]
+    c(g$coefficients[2], se)
+  }, numeric(2)))
+  out[c("ts_est", "ts_se", "ts_k")] <- iv_pool(st[, 1], st[, 2])[c("estimate", "se", "k")]
+  out
+}
+```
+
+```{r study-b-run}
+beta_b <- c(trt = 0.4, w = 0.4); p_b <- 3
+file_b <- "../results/sim_study_b.rds"
+if (params$rerun || !file.exists(file_b)) {
+  jobs <- unlist(lapply(c(6, 12, 24), function(K)
+    lapply(seq_len(params$n_rep), function(r)
+      list(K = K, rep = r, seed = 20270000 + 100000 * K + r))), recursive = FALSE)
+  res_b <- as.data.frame(do.call(rbind, run_parallel(
+    jobs, one_site, params$cores, export = c("gen_site", "one_site"))))
+  saveRDS(res_b, file_b)
+}
+res_b <- readRDS(file_b)
+n_rep_b <- max(res_b$rep)
+```
+
+## Results
+
+```{r study-b-summary}
+sum_b <- do.call(rbind, lapply(c(6, 12, 24), function(K) {
+  r <- res_b[res_b$K == K, ]
+  qz <- rep(qnorm(0.975), nrow(r)); qt <- rep(qt(0.975, K - p_b), nrow(r))
+  do.call(rbind, lapply(c("ind", "exc"), function(pre) do.call(rbind, lapply(c("trt", "w"), function(v) {
+    est <- r[[paste0(pre, "_est_", v)]]
+    rows <- rbind(
+      "LZ, normal" = perf(est, r[[paste0(pre, "_LZ_", v)]], beta_b[[v]], qz),
+      "LZ, t"      = perf(est, r[[paste0(pre, "_LZ_", v)]], beta_b[[v]], qt),
+      "MD, t"      = perf(est, r[[paste0(pre, "_MD_", v)]], beta_b[[v]], qt),
+      "KC, t"      = perf(est, r[[paste0(pre, "_KC_", v)]], beta_b[[v]], qt),
+      "FG, t"      = perf(est, r[[paste0(pre, "_FG_", v)]], beta_b[[v]], qt))
+    data.frame(K = K, working = c(ind = "independence", exc = "exchangeable")[[pre]],
+               coefficient = c(trt = "treatment (within sites)",
+                               w = "site characteristic")[[v]],
+               method = rownames(rows), rows,
+               se_ratio = rows[, "mean_se"] / rows[, "emp_sd"], row.names = NULL)
+  }))))
+}))
+write.csv(sum_b, "../results/sim_study_b_summary.csv", row.names = FALSE)
+
+ts_b <- do.call(rbind, lapply(c(6, 12, 24), function(K) {
+  r <- res_b[res_b$K == K, ]
+  data.frame(K = K, t(perf(r$ts_est, r$ts_se, beta_b[["trt"]], rep(qnorm(0.975), nrow(r)))))
+}))
+ts_b$se_ratio <- ts_b$mean_se / ts_b$emp_sd
+write.csv(ts_b, "../results/sim_study_b_two_stage.csv", row.names = FALSE)
+
+exc_b <- data.frame(K = c(6, 12, 24),
+  admissible = as.vector(tapply(res_b$exc_conv, res_b$K, mean)),
+  mean_alpha = as.vector(tapply(res_b$exc_alpha, res_b$K, mean, na.rm = TRUE)))
+write.csv(exc_b, "../results/sim_study_b_exchangeable.csv", row.names = FALSE)
+
+knitr::kable(sum_b[sum_b$working == "independence", -2],
+  digits = c(0, 0, 0, 0, 4, 3, 3, 3, 2), row.names = FALSE,
+  caption = paste("Study B, independence working correlation,", n_rep_b,
+                  "replicates per row (true values 0.4)."))
+knitr::kable(ts_b, digits = c(0, 0, 4, 3, 3, 3, 2), row.names = FALSE,
+  caption = "Study B, two-stage analysis of the treatment coefficient.")
+knitr::kable(exc_b, digits = 3, row.names = FALSE,
+  caption = paste("Study B, exchangeable working correlation: share of",
+                  "replicates in which the iteration converged with an",
+                  "admissible correlation, and mean estimated correlation."))
+knitr::kable(sum_b[sum_b$working == "exchangeable", -2],
+  digits = c(0, 0, 0, 0, 4, 3, 3, 3, 2), row.names = FALSE,
+  caption = "Study B, exchangeable working correlation (converged replicates).")
+```
+
+```{r study-b-table}
+## Table 3 of the paper (independence working correlation).
+b <- sum_b[sum_b$working == "independence", ]
+gb <- function(method, col) b[b$method == method, col]
+table3 <- data.frame(
+  Coefficient = gb("LZ, t", "coefficient"), Sites = gb("LZ, t", "K"),
+  sd = gb("LZ, t", "emp_sd"),
+  r_lz = gb("LZ, t", "se_ratio"), r_fg = gb("FG, t", "se_ratio"),
+  r_kc = gb("KC, t", "se_ratio"), r_md = gb("MD, t", "se_ratio"),
+  c_lzn = 100 * gb("LZ, normal", "coverage"), c_lz = 100 * gb("LZ, t", "coverage"),
+  c_fg = 100 * gb("FG, t", "coverage"), c_kc = 100 * gb("KC, t", "coverage"),
+  c_md = 100 * gb("MD, t", "coverage"))
+table3 <- table3[order(table3$Coefficient, table3$Sites), ]
+writeLines(knitr::kable(table3, format = "pipe", row.names = FALSE,
+  digits = c(0, 0, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1),
+  col.names = c("Coefficient", "Sites", "SD", "LZ", "FG", "KC", "MD",
+                "LZ, normal", "LZ, t", "FG, t", "KC, t", "MD, t")),
+  "../results/table3_study_b.md")
+```
+
+Three further quantities quoted in the paper: the correlation between the
+outcomes of two participants of a site implied by the latent correlation; the
+treatment log odds ratio conditional on the site, which is what an analysis
+within sites estimates; and the reasons for the failures of the exchangeable
+fit, for which the failing replicates are generated again from their seeds.
+
+```{r study-b-design}
+bb <- eval(formals(gen_site)$beta); rb <- formals(gen_site)$r
+mu_b <- stats::plogis(bb[1] + c(0, bb[2], bb[3], bb[2] + bb[3]))
+cond_lor <- function(w, a) {                  # log odds ratio given the site effect a
+  pr <- function(trt) stats::pnorm((stats::qnorm(stats::plogis(
+    bb[1] + bb[2] * trt + bb[3] * w)) - sqrt(rb) * a) / sqrt(1 - rb))
+  stats::qlogis(pr(1)) - stats::qlogis(pr(0))
+}
+design <- rbind(
+  data.frame(study = "A", quantity = names(design_a), value = unname(design_a)),
+  data.frame(study = "B", quantity = c("latent", "binary_min", "binary_max",
+      "conditional_log_or_w0", "conditional_log_or_w1"),
+    value = c(rb, range(vapply(mu_b, function(p) bin_cor(p, p, rb), 0)),
+      vapply(0:1, function(w) stats::integrate(function(a)
+        cond_lor(w, a) * stats::dnorm(a), -8, 8)$value, 0))))
+write.csv(design, "../results/sim_design_quantities.csv", row.names = FALSE)
+knitr::kable(design, digits = 4, row.names = FALSE, caption = paste(
+  "Quantities implied by the data-generating mechanisms."))
+
+fail <- res_b[res_b$exc_conv == 0, c("K", "rep")]
+why <- vapply(seq_len(nrow(fail)), function(i) {
+  set.seed(20270000 + 100000 * fail$K[i] + fail$rep[i])     # the seed of one_site()
+  d <- gen_site(fail$K[i]); msg <- character(0)
+  fit <- tryCatch(withCallingHandlers(
+    fedgee(split(d, d$site), y ~ trt + w, "site", binomial(), "exchangeable",
+           tol = 1e-8, check_nesting = FALSE),
+    warning = function(w) { msg <<- c(msg, conditionMessage(w)); invokeRestart("muffleWarning") }),
+    error = function(e) NULL)
+  if (!is.null(fit) && fit$converged) "converged"
+  else if (any(grepl("admissible range", msg))) "correlation estimate outside the admissible range"
+  else "no convergence"
+}, "")
+fail_b <- as.data.frame(table(K = fail$K, reason = why), responseName = "replicates")
+fail_b <- fail_b[fail_b$replicates > 0, ]
+write.csv(fail_b, "../results/sim_study_b_exchangeable_failures.csv", row.names = FALSE)
+knitr::kable(fail_b, row.names = FALSE, caption = paste(
+  "Study B, exchangeable working correlation: failed fits by reason."))
+stopifnot(!any(why == "converged"))
+```
+
+```{r study-b-figure, fig.width = 7.2, fig.height = 3.1, dpi = 150}
+fb <- sum_b[sum_b$working == "independence", ]
+fb$coefficient <- factor(fb$coefficient,
+  c("site characteristic", "treatment (within sites)"),
+  c("Covariate constant within sites", "Treatment allocated within sites"))
+fb$method <- factor(fb$method, c("LZ, normal", "LZ, t", "FG, t", "KC, t", "MD, t"))
+cols_b <- c("LZ, normal" = "#999999", "LZ, t" = "#000000", "FG, t" = "#009E73",
+            "KC, t" = "#0072B2", "MD, t" = "#CC79A7")
+shps_b <- c("LZ, normal" = 4, "LZ, t" = 16, "FG, t" = 15, "KC, t" = 17, "MD, t" = 18)
+mcb <- 1.96 * sqrt(0.95 * 0.05 / n_rep_b)
+fig_b <- ggplot(fb, aes(K, coverage, colour = method, shape = method)) +
+  annotate("rect", xmin = 0, xmax = Inf, ymin = 0.95 - mcb, ymax = 0.95 + mcb,
+           fill = "grey85", alpha = 0.6) +
+  geom_hline(yintercept = 0.95, linewidth = 0.3, colour = "grey40") +
+  geom_line(linewidth = 0.5) + geom_point(size = 1.9) +
+  facet_wrap(~ coefficient, nrow = 1) +
+  scale_x_log10(breaks = c(6, 12, 24)) +
+  scale_colour_manual(values = cols_b) + scale_shape_manual(values = shps_b) +
+  labs(x = "Sites (each one cluster)", y = "Coverage of the 95% interval") +
+  theme_paper()
+ggsave("../results/fig_study_b.png", fig_b, width = 7.2, height = 3.1, dpi = 400)
+fig_b
+```
+
+```{r session}
+sessionInfo()
+```

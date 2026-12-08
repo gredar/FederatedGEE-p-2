@@ -1,0 +1,10 @@
+"study","quantity","value"
+"A","latent",0.5
+"A","binary_min",0.319345967872176
+"A","binary_max",0.332338539672416
+"A","binary_mean",0.326573467733108
+"B","latent",0.05
+"B","binary_min",0.0279608736038366
+"B","binary_max",0.0316752246914635
+"B","conditional_log_or_w0",0.413932207039073
+"B","conditional_log_or_w1",0.413506474892541

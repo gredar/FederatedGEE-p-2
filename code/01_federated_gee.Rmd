@@ -1,0 +1,676 @@
+---
+title: "Federated generalised estimating equations: functions and numerical checks"
+subtitle: "Code file 1 of 3"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include = FALSE, purl = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>")
+dir.create("../results", showWarnings = FALSE)
+```
+
+This file defines the functions used in the paper and checks them. The other
+two files read the chunks that define functions from this file and source them;
+the chunks of the numerical checks carry `purl = FALSE`, are skipped there (and
+by `knitr::purl()`), and run only when this file is rendered.
+
+A federation is emulated on one machine: `sites` is a list of data frames, one
+per site. A *site function* reads one element of that list and nothing else;
+the *coordinator* sees only what the site functions return. Every message is
+counted, so that what travels can be reported.
+
+# Site functions
+
+## Design
+
+```{r site-design}
+#' What a site prepares from its own rows before any exchange.
+#'
+#' Complete cases on the model variables and on the cluster identifier; design
+#' matrix on factor levels agreed in advance (`xlev`); rows sorted so that each
+#' cluster is contiguous, in the order in which its rows appear (the order that
+#' defines "adjacent" for the AR(1) structure).
+fg_design <- function(data, formula, id, xlev = NULL) {
+  vars <- unique(c(all.vars(formula), id))
+  data <- data[stats::complete.cases(data[, vars, drop = FALSE]), , drop = FALSE]
+  data <- data[order(match(data[[id]], unique(data[[id]]))), , drop = FALSE]
+  mf <- stats::model.frame(formula, data = data, xlev = xlev,
+                           drop.unused.levels = FALSE)
+  X <- stats::model.matrix(stats::terms(formula), mf, xlev = xlev)
+  y <- stats::model.response(mf)
+  if (is.factor(y)) y <- as.numeric(y != levels(y)[1])
+  off <- stats::model.offset(mf)
+  cl <- match(data[[id]], unique(data[[id]]))          # 1, 1, 1, 2, 2, ...
+  n_i <- tabulate(cl)
+  pos <- stats::ave(cl, cl, FUN = seq_along)           # position inside cluster
+  list(X = X, y = as.numeric(y), offset = if (is.null(off)) 0 else off,
+       cl = cl, n_i = n_i, first = pos == 1L, last = pos == n_i[cl],
+       N = nrow(X), m = length(n_i), id = as.character(unique(data[[id]])))
+}
+
+#' Counts a site sends once: observations, clusters, and the number of
+#' within-cluster pairs that the working correlation uses.
+fg_site_counts <- function(s, corstr) {
+  pairs <- switch(corstr,
+                  independence = 0,
+                  exchangeable = sum(s$n_i * (s$n_i - 1) / 2),
+                  ar1          = sum(s$n_i - 1))
+  c(N = s$N, m = s$m, pairs = pairs)
+}
+```
+
+## Working correlation
+
+For the three structures the inverse of $\mathbf{R}_i(\alpha)$ acts on the rows
+of a cluster through sums of those rows, so no $n_i \times n_i$ matrix is ever
+formed:
+
+- independence: $\mathbf{R}_i^{-1} = \mathbf{I}$;
+- exchangeable: $\mathbf{R}_i^{-1} = \{\mathbf{I} - c_i \mathbf{1}\mathbf{1}^\top\}/(1-\alpha)$, with $c_i = \alpha/(1 - \alpha + n_i\alpha)$;
+- AR(1): $\mathbf{R}_i^{-1}$ is tridiagonal, with diagonal $1, 1+\alpha^2, \dots, 1+\alpha^2, 1$ and off-diagonal $-\alpha$, all divided by $1-\alpha^2$ (and $\mathbf{R}_i^{-1} = 1$ for a cluster of one observation).
+
+```{r site-rinv}
+#' Apply R_i(alpha)^{-1} to the rows of M, cluster by cluster, without forming
+#' any n_i x n_i matrix. M has one row per observation of the site.
+fg_rinv <- function(M, s, alpha, corstr) {
+  M <- as.matrix(M)
+  if (corstr == "independence" || alpha == 0) return(M)
+  if (corstr == "exchangeable") {
+    c_i <- alpha / (1 - alpha + s$n_i * alpha)
+    tot <- rowsum(M, s$cl, reorder = FALSE)            # 1'M_i, one row per cluster
+    return((M - c_i[s$cl] * tot[s$cl, , drop = FALSE]) / (1 - alpha))
+  }
+  if (corstr == "ar1") {
+    N <- nrow(M)
+    lead <- rbind(M[-1, , drop = FALSE], 0); lead[s$last, ] <- 0
+    lag  <- rbind(0, M[-N, , drop = FALSE]); lag[s$first, ] <- 0
+    w <- ifelse(s$first & s$last, 1 - alpha^2,         # cluster of one row
+                ifelse(s$first | s$last, 1, 1 + alpha^2))
+    return((w * M - alpha * (lead + lag)) / (1 - alpha^2))
+  }
+  stop("unknown working correlation: ", corstr)
+}
+```
+
+## Message of an iteration round
+
+```{r site-round}
+#' Pearson residuals e and the scaled derivative matrix A^{-1/2} D at beta.
+fg_site_linear <- function(s, beta, family) {
+  eta <- drop(s$X %*% beta) + s$offset
+  mu  <- family$linkinv(eta)
+  sv  <- sqrt(family$variance(mu))
+  list(Dt = s$X * (family$mu.eta(eta) / sv), e = (s$y - mu) / sv)
+}
+
+#' One site's reply in an iteration round, at the broadcast (beta, alpha):
+#'   U  = sum_i D_i' V_i^{-1} (y_i - mu_i)        (p numbers)
+#'   B  = sum_i D_i' V_i^{-1} D_i                  (p(p+1)/2 distinct numbers)
+#'   s2 = sum of squared Pearson residuals         (1 number)
+#'   cp = sum of within-cluster products of Pearson residuals, over all pairs
+#'        (exchangeable) or adjacent pairs (AR(1))  (1 number; none for
+#'        independence)
+#' V_i is the working covariance without the scale phi, which cancels from the
+#' update of beta and from every sandwich estimator.
+fg_site_round <- function(s, beta, alpha, family, corstr) {
+  l  <- fg_site_linear(s, beta, family)
+  G  <- fg_rinv(cbind(l$Dt, l$e), s, alpha, corstr)
+  p  <- ncol(s$X)
+  out <- list(U = drop(crossprod(l$Dt, G[, p + 1])),
+              B = crossprod(l$Dt, G[, seq_len(p), drop = FALSE]),
+              s2 = sum(l$e^2))
+  if (corstr == "exchangeable") {
+    tot <- drop(rowsum(l$e, s$cl, reorder = FALSE))
+    out$cp <- sum(tot^2 - drop(rowsum(l$e^2, s$cl, reorder = FALSE))) / 2
+  } else if (corstr == "ar1") {
+    out$cp <- sum((l$e * c(l$e[-1], 0))[!s$last])
+  }
+  out
+}
+
+#' First reply of the generalised linear model start: one weighted least
+#' squares step from the starting values that glm() derives from the outcome.
+fg_site_init <- function(s, family) {
+  y <- s$y; nobs <- length(y); weights <- rep(1, nobs)
+  etastart <- NULL; start <- NULL; mustart <- NULL; n <- NULL
+  eval(family$initialize)
+  eta <- family$linkfun(mustart)
+  mu  <- family$linkinv(eta)
+  g   <- family$mu.eta(eta)
+  w   <- g^2 / family$variance(mu)
+  z   <- eta - s$offset + (y - mu) / g
+  list(XWX = crossprod(s$X, w * s$X), XWz = drop(crossprod(s$X, w * z)))
+}
+```
+
+## Message of the final round
+
+Let $\mathbf{B}_i = \mathbf{D}_i^\top\mathbf{V}_i^{-1}\mathbf{D}_i$ and
+$\mathbf{U}_i = \mathbf{D}_i^\top\mathbf{V}_i^{-1}(\mathbf{y}_i-\boldsymbol\mu_i)$
+be the contributions of cluster $i$ and $\mathbf{B} = \sum_i \mathbf{B}_i$ the
+bread of the whole network. The three bias-corrected estimators replace
+$\mathbf{U}_i$ in the meat by
+
+- Mancl–DeRouen: $(\mathbf{I} - \mathbf{B}_i\mathbf{B}^{-1})^{-1}\,\mathbf{U}_i$;
+- Kauermann–Carroll: $(\mathbf{I} - \mathbf{B}_i\mathbf{B}^{-1})^{-1/2}\,\mathbf{U}_i$;
+- Fay–Graubard: $\operatorname{diag}\{(1 - \min(b, [\mathbf{B}_i\mathbf{B}^{-1}]_{jj}))^{-1/2}\}\,\mathbf{U}_i$.
+
+All three need only the cluster's own $p \times p$ matrix $\mathbf{B}_i$, its
+score $\mathbf{U}_i$, and the broadcast $\mathbf{B}^{-1}$.
+
+```{r site-final}
+#' One site's reply in the final round: its uncorrected and bias-corrected
+#' meats, each a sum over the site's own clusters of p x p outer products.
+#'
+#' @param Binv the broadcast inverse of the pooled bread.
+#' @param b    bound of the Fay-Graubard correction (0.75 in their paper).
+fg_site_final <- function(s, beta, alpha, family, corstr, Binv, b = 0.75,
+                          corrections = c("MD", "KC", "FG")) {
+  l  <- fg_site_linear(s, beta, family)
+  p  <- ncol(s$X)
+  G  <- fg_rinv(cbind(l$Dt, l$e), s, alpha, corstr)
+  RD <- G[, seq_len(p), drop = FALSE]
+  U  <- rowsum(l$Dt * G[, p + 1], s$cl, reorder = FALSE)       # m x p cluster scores
+  out <- list(LZ = crossprod(U))
+  if (!length(corrections)) return(out)
+  ia <- rep(seq_len(p), each = p); ib <- rep(seq_len(p), times = p)
+  Bi <- rowsum(l$Dt[, ia, drop = FALSE] * RD[, ib, drop = FALSE], s$cl,
+               reorder = FALSE)                                 # m x p^2 cluster breads
+  R  <- chol(Binv)                                              # Binv = R'R
+  Ri <- backsolve(R, diag(p))
+  Us <- lapply(corrections, function(z) matrix(0, s$m, p))
+  names(Us) <- corrections
+  for (i in seq_len(s$m)) {
+    B_i <- matrix(Bi[i, ], p, p)
+    B_i <- (B_i + t(B_i)) / 2
+    u   <- U[i, ]
+    if ("MD" %in% corrections)
+      Us$MD[i, ] <- solve(diag(p) - B_i %*% Binv, u)
+    if ("KC" %in% corrections) {
+      ev <- eigen(R %*% B_i %*% t(R), symmetric = TRUE)         # leverages
+      if (any(ev$values > 1 - 1e-10))
+        stop("a cluster has leverage 1: the Kauermann-Carroll correction is undefined")
+      Us$KC[i, ] <- Ri %*% (ev$vectors %*%
+        ((1 - ev$values)^(-1 / 2) * crossprod(ev$vectors, R %*% u)))
+    }
+    if ("FG" %in% corrections)
+      Us$FG[i, ] <- u / sqrt(1 - pmin(b, diag(B_i %*% Binv)))
+  }
+  c(out, lapply(Us, crossprod))
+}
+```
+
+## Nesting check
+
+```{r site-nesting}
+#' A cluster must lie within one site. Each site sends a keyed hash of each of
+#' its cluster identifiers; the coordinator, which does not hold the key, checks
+#' that no hash arrives from two sites. Needs the package 'digest'.
+fg_check_nesting <- function(sites, id, key = "a key agreed among the sites") {
+  if (!requireNamespace("digest", quietly = TRUE)) {
+    warning("package 'digest' not available: nesting not checked")
+    return(invisible(NA))
+  }
+  h <- lapply(sites, function(d)                                # at each site
+    vapply(unique(as.character(d[[id]])),
+           function(i) digest::hmac(key, i, "sha256"), ""))
+  if (anyDuplicated(unlist(h, use.names = FALSE)))              # coordinator
+    stop("a cluster identifier appears at more than one site", call. = FALSE)
+  invisible(TRUE)
+}
+```
+
+# Coordinator
+
+```{r coordinator}
+#' Sum of a named component over the sites' messages. The coordinator uses the
+#' sites' replies only through these sums.
+fg_sum <- function(msgs, what) Reduce(`+`, lapply(msgs, `[[`, what))
+
+#' The same sum when every reply is hidden by pairwise additive masks: sites k
+#' and l share a random vector that k adds and l subtracts, so each reply the
+#' coordinator receives is noise and only the sum over all sites is meaningful.
+#' This is an illustration in floating point of the idea of secure aggregation
+#' (Bonawitz et al. 2017); a real protocol works with integers modulo a large
+#' number, derives the masks from shared keys and handles sites that drop out.
+fg_masked_sum <- function(msgs, what, scale = 1e3) {
+  x <- lapply(msgs, function(m) as.numeric(m[[what]]))
+  K <- length(x)
+  for (k in seq_len(K - 1)) for (l in seq(k + 1, K)) {
+    r <- stats::runif(length(x[[k]]), -scale, scale)   # known to k and l only
+    x[[k]] <- x[[k]] + r; x[[l]] <- x[[l]] - r
+  }
+  s <- Reduce(`+`, x)                                  # all the coordinator sees
+  dim(s) <- dim(msgs[[1]][[what]])
+  s
+}
+
+#' Federated GEE: Fisher scoring on sums of site messages.
+#'
+#' @param sites     list of data frames, one per site.
+#' @param formula   mean model, the same at every site.
+#' @param id        name of the cluster column. Every cluster lies within one
+#'                  site; a site may be a single cluster.
+#' @param family    a glm family object (variance function and link).
+#' @param corstr    "independence", "exchangeable" or "ar1".
+#' @param df_adjust FALSE: phi = s2 / N and alpha = cp / (phi * pairs), the
+#'                  conventions of geepack; TRUE: N - p and pairs - p in the
+#'                  denominators, as in Liang and Zeger (1986) and geeM.
+#' @param corrections bias-corrected sandwich estimators to request in the
+#'                  final round, any of "MD", "KC", "FG".
+#' @param sum_fun   how the coordinator obtains the sum of a message component
+#'                  over the sites: fg_sum() adds the replies in clear;
+#'                  fg_masked_sum() adds replies hidden by pairwise masks.
+#' @return a list: coefficients, alpha, phi, vcov (list of covariance matrices:
+#'   naive, LZ, MD, KC, FG), se (matrix), counts (per site), few_clusters (the
+#'   sites with no more clusters than coefficients, whose meat should not
+#'   travel in clear; see the paper, Section 5), m, N, p, df, iterations,
+#'   rounds, converged, travel (numbers sent per site and round, and numbers
+#'   broadcast), and, if keep = TRUE, the messages themselves.
+fedgee <- function(sites, formula, id, family = stats::binomial(),
+                   corstr = c("independence", "exchangeable", "ar1"),
+                   df_adjust = FALSE, corrections = c("MD", "KC", "FG"),
+                   xlev = NULL, tol = 1e-8, maxit = 100, b = 0.75,
+                   check_nesting = TRUE, keep = FALSE, sum_fun = fg_sum) {
+  corstr <- match.arg(corstr)
+  if (is.function(family)) family <- family()
+  if (is.null(names(sites))) names(sites) <- paste0("site", seq_along(sites))
+  if (check_nesting && length(sites) > 1) fg_check_nesting(sites, id)
+  if (is.null(xlev)) {                       # factor levels agreed in advance
+    xlev <- list()
+    for (v in all.vars(formula)) {
+      lv <- unique(unlist(lapply(sites, function(d) {
+        x <- d[[v]]
+        if (is.factor(x)) levels(x) else if (is.character(x)) sort(unique(x))
+      })))
+      if (length(lv)) xlev[[v]] <- lv
+    }
+  }
+
+  ## ---- at the sites: designs; once: counts --------------------------------
+  S <- lapply(sites, fg_design, formula = formula, id = id, xlev = xlev)
+  S <- S[vapply(S, function(s) s$N > 0, logical(1))]
+  K <- length(S); p <- ncol(S[[1]]$X); cn <- colnames(S[[1]]$X)
+  counts <- t(vapply(S, fg_site_counts, numeric(3), corstr = corstr))
+  N <- sum(counts[, "N"]); m <- sum(counts[, "m"]); pairs <- sum(counts[, "pairs"])
+  has_alpha <- corstr != "independence"
+  d <- if (df_adjust) p else 0
+  if (has_alpha && pairs - d <= 0) stop("no within-cluster pairs: use independence")
+  ## admissible range of alpha: R_i positive definite for the largest cluster
+  a_min <- if (corstr == "exchangeable")
+    -1 / (max(vapply(S, function(s) max(s$n_i), 1)) - 1) else -1
+
+  travel <- list()
+  log_round <- function(stage, up, down)
+    travel[[length(travel) + 1]] <<- data.frame(
+      round = length(travel) + 1, stage = stage, up_per_site = up, down = down)
+  pp <- p * (p + 1) / 2
+  log_round("counts", 3, 0)
+
+  ## ---- start: one weighted least squares step, as glm() -------------------
+  ini  <- lapply(S, fg_site_init, family = family)
+  beta <- drop(solve(sum_fun(ini, "XWX"), sum_fun(ini, "XWz")))
+  log_round("start", pp + p, 0)
+
+  ## ---- iterations ---------------------------------------------------------
+  ## Stage "GLM": alpha held at 0 until beta has converged (the independence
+  ## fit). Stage "GEE": alpha released; beta and alpha are updated together,
+  ## alpha from the residual moments of the round just received.
+  alpha <- 0; free <- FALSE; converged <- FALSE; iter <- 0; msgs_all <- list()
+  repeat {
+    iter <- iter + 1
+    msgs <- lapply(S, fg_site_round, beta = beta, alpha = alpha,
+                   family = family, corstr = corstr)
+    if (keep) msgs_all[[length(msgs_all) + 1]] <-
+      list(beta = beta, alpha = alpha, replies = msgs)
+    log_round(if (free) "GEE" else "GLM", pp + p + 1 + has_alpha, p + free)
+    B     <- sum_fun(msgs, "B")
+    step  <- drop(solve(B, sum_fun(msgs, "U")))
+    phi   <- sum_fun(msgs, "s2") / (N - d)
+    a_new <- if (has_alpha) sum_fun(msgs, "cp") / (phi * (pairs - d)) else 0
+    if (!all(is.finite(step)) || !is.finite(a_new) || a_new >= 1 || a_new <= a_min) {
+      warning("fedgee: iteration left the admissible range (alpha = ",
+              signif(a_new, 4), "); no solution returned as converged")
+      break
+    }
+    small <- max(abs(step)) < tol
+    if (!has_alpha && small) { converged <- TRUE; break }
+    if (has_alpha && free && small && abs(a_new - alpha) < tol) {
+      converged <- TRUE; break
+    }
+    if (iter >= maxit) break
+    if (has_alpha && !free && small) { free <- TRUE; alpha <- a_new; next }
+    beta <- beta + step
+    if (free) alpha <- a_new
+  }
+  ## (beta, alpha) are the values at which the last sums were computed.
+  names(beta) <- cn
+  Binv <- solve(B)
+
+  ## ---- final round: meats at the solution ---------------------------------
+  fin <- lapply(S, fg_site_final, beta = beta, alpha = alpha,
+                family = family, corstr = corstr, Binv = Binv, b = b,
+                corrections = corrections)
+  log_round("final", (1 + length(corrections)) * pp, p + has_alpha + pp)
+  types <- c("LZ", corrections)
+  vc <- lapply(types, function(z) {
+    V <- Binv %*% sum_fun(fin, z) %*% Binv; dimnames(V) <- list(cn, cn); V
+  })
+  names(vc) <- types
+  naive <- phi * Binv; dimnames(naive) <- list(cn, cn)
+  vc <- c(list(naive = naive), vc)
+
+  travel <- do.call(rbind, travel)
+  out <- list(coefficients = beta, alpha = if (has_alpha) alpha else NA_real_,
+              phi = phi, vcov = vc, se = sapply(vc, function(V) sqrt(diag(V))),
+              counts = counts, few_clusters = names(S)[counts[, "m"] <= p],
+              m = m, N = N, p = p, df = m - p, K = K, corstr = corstr,
+              family = family, iterations = iter, rounds = nrow(travel),
+              converged = converged, travel = travel,
+              up_total_per_site = sum(travel$up_per_site),
+              down_total = sum(travel$down), Binv = Binv)
+  if (keep) out$messages <- list(rounds = msgs_all, final = fin)
+  out
+}
+
+#' Coefficient table with Wald intervals: normal or t with m - p degrees of
+#' freedom.
+fg_table <- function(fit, type = "LZ", ref = c("z", "t"), level = 0.95) {
+  ref <- match.arg(ref)
+  se <- fit$se[, type]
+  q  <- if (ref == "z") stats::qnorm(1 - (1 - level) / 2) else
+    stats::qt(1 - (1 - level) / 2, df = max(fit$df, 1))
+  data.frame(term = names(fit$coefficients), estimate = fit$coefficients,
+             se = se, lower = fit$coefficients - q * se,
+             upper = fit$coefficients + q * se, row.names = NULL)
+}
+```
+
+# Two-stage comparator
+
+```{r two-stage}
+#' First stage of a two-stage analysis: the same GEE fitted at each site alone.
+#'
+#' For each site: the estimate of one coefficient with its Liang-Zeger and
+#' Mancl-DeRouen standard errors, the number of clusters, and a status. A site
+#' is not usable ("failed") if it has fewer than two clusters, if the fit stops
+#' with an error or does not converge, or if the estimate is not finite or is
+#' implausibly large (|estimate| > `big`), the usual trace of separation in a
+#' small site. The Mancl-DeRouen standard error may be missing for a usable
+#' site, when a cluster has leverage one.
+site_gee_fits <- function(sites, formula, id, family, corstr, term,
+                          df_adjust = FALSE, big = 10, tol = 1e-8, maxit = 50) {
+  if (is.function(family)) family <- family()
+  xlev <- list()
+  for (v in all.vars(formula)) {
+    lv <- unique(unlist(lapply(sites, function(d) {
+      x <- d[[v]]
+      if (is.factor(x)) levels(x) else if (is.character(x)) sort(unique(x))
+    })))
+    if (length(lv)) xlev[[v]] <- lv
+  }
+  one <- function(d) {
+    out <- c(est = NA_real_, se_LZ = NA_real_, se_MD = NA_real_,
+             m = fg_design(d, formula, id, xlev)$m)    # clusters with data
+    if (out[["m"]] < 2) return(out)
+    fit <- function(corrections) tryCatch(suppressWarnings(
+      fedgee(list(d), formula, id, family, corstr, df_adjust = df_adjust,
+             corrections = corrections, xlev = xlev, tol = tol, maxit = maxit,
+             check_nesting = FALSE)), error = function(e) NULL)
+    f <- fit("MD")
+    if (is.null(f)) f <- fit(character(0))        # MD undefined: LZ only
+    if (is.null(f) || !f$converged) return(out)
+    est <- f$coefficients[[term]]; se <- f$se[term, "LZ"]
+    if (!is.finite(est) || !is.finite(se) || se <= 0 || abs(est) > big) return(out)
+    out[c("est", "se_LZ")] <- c(est, se)
+    if ("MD" %in% colnames(f$se) && is.finite(f$se[term, "MD"]))
+      out["se_MD"] <- f$se[term, "MD"]
+    out
+  }
+  as.data.frame(t(vapply(sites, one, numeric(4))))
+}
+
+#' Second stage: inverse-variance pooling of site estimates (common effect),
+#' with the DerSimonian-Laird between-site variance for reference.
+iv_pool <- function(est, se) {
+  ok <- is.finite(est) & is.finite(se) & se > 0
+  out <- c(estimate = NA_real_, se = NA_real_, k = sum(ok), tau2 = NA_real_)
+  if (!any(ok)) return(out)
+  y <- est[ok]; w <- 1 / se[ok]^2
+  out["estimate"] <- sum(w * y) / sum(w); out["se"] <- sqrt(1 / sum(w))
+  if (sum(ok) > 1) {
+    Q <- sum(w * (y - out[["estimate"]])^2)
+    out["tau2"] <- max(0, (Q - (sum(ok) - 1)) / (sum(w) - sum(w^2) / sum(w)))
+  }
+  out
+}
+```
+
+# Numerical checks
+
+The checks below compare the federated fit with three references computed on
+the stacked data:
+
+1. `geepack::geeglm()` (independence and exchangeable; its moment estimators
+   divide by $N$ and by the number of pairs);
+2. `geeM::geem()` (independence, exchangeable and AR(1); denominators $N - p$
+   and pairs $- p$);
+3. a direct implementation of the sandwich estimators that forms every
+   $n_i \times n_i$ matrix $\mathbf{V}_i$ and leverage $\mathbf{H}_{ii}$
+   explicitly, which checks the $p \times p$ identities used at the sites.
+
+```{r check-reference, purl = FALSE}
+library(geepack)
+library(geeM)
+
+#' Reference sandwich estimators on stacked data, with explicit n_i x n_i
+#' matrices, at given (beta, alpha).
+ref_sandwich <- function(data, formula, id, family, corstr, beta, alpha, b = 0.75) {
+  s <- fg_design(data, formula, id)
+  p <- ncol(s$X)
+  eta <- drop(s$X %*% beta) + s$offset; mu <- family$linkinv(eta)
+  Rfun <- function(n) switch(corstr,
+    independence = diag(n),
+    exchangeable = (1 - alpha) * diag(n) + alpha,
+    ar1 = alpha^abs(outer(seq_len(n), seq_len(n), "-")))
+  parts <- lapply(seq_len(s$m), function(i) {
+    r <- s$cl == i
+    D <- s$X[r, , drop = FALSE] * family$mu.eta(eta[r])
+    A12 <- diag(sqrt(family$variance(mu[r])), sum(r))
+    V <- A12 %*% Rfun(sum(r)) %*% A12
+    list(D = D, V = V, res = s$y[r] - mu[r])
+  })
+  B <- Reduce(`+`, lapply(parts, function(z) t(z$D) %*% solve(z$V, z$D)))
+  Binv <- solve(B)
+  msqrt <- function(S, pow) {                         # symmetric matrix power
+    e <- eigen(S, symmetric = TRUE); e$vectors %*% (e$values^pow * t(e$vectors))
+  }
+  meat <- function(type) Reduce(`+`, lapply(parts, function(z) {
+    n <- length(z$res); Vi <- solve(z$V)
+    H <- z$D %*% Binv %*% t(z$D) %*% Vi
+    u <- switch(type,
+      LZ = t(z$D) %*% Vi %*% z$res,
+      MD = t(z$D) %*% Vi %*% solve(diag(n) - H, z$res),
+      KC = {
+        V12 <- msqrt(z$V, 1 / 2); Vm12 <- msqrt(z$V, -1 / 2)
+        Hs <- Vm12 %*% z$D %*% Binv %*% t(z$D) %*% Vm12
+        t(z$D) %*% Vi %*% V12 %*% msqrt(diag(n) - Hs, -1 / 2) %*% Vm12 %*% z$res
+      },
+      FG = {
+        Q <- t(z$D) %*% Vi %*% z$D %*% Binv
+        diag(1 / sqrt(1 - pmin(b, diag(Q))), p) %*% t(z$D) %*% Vi %*% z$res
+      })
+    tcrossprod(u)
+  }))
+  sapply(c("LZ", "MD", "KC", "FG"), function(z)
+    sqrt(diag(Binv %*% meat(z) %*% Binv)))
+}
+
+#' A data set with unbalanced clusters, split at random into K sites by
+#' cluster, with site sizes drawn unequal.
+make_data <- function(m, K, fam, seed) {
+  set.seed(seed)
+  n_i <- sample(1:6, m, replace = TRUE)
+  id  <- rep(seq_len(m), n_i)
+  d <- data.frame(id = id, t = stats::ave(id, id, FUN = seq_along) - 1,
+                  trt = rep(rbinom(m, 1, 0.5), n_i), x = rnorm(length(id)))
+  u  <- rep(rnorm(m, sd = 0.5), n_i)
+  lp <- -0.3 + 0.5 * d$trt + 0.15 * d$t + 0.3 * d$x + u
+  d$y <- switch(fam,
+    gaussian = lp + rnorm(nrow(d)),
+    binomial = rbinom(nrow(d), 1, plogis(lp)),
+    poisson  = rpois(nrow(d), exp(lp)))
+  site <- sample(seq_len(K), m, replace = TRUE, prob = (1:K) / sum(1:K))
+  d$site <- site[id]
+  d
+}
+```
+
+```{r check-run, purl = FALSE}
+grid <- expand.grid(fam = c("gaussian", "binomial", "poisson"),
+                    corstr = c("independence", "exchangeable", "ar1"),
+                    rep = 1:20, stringsAsFactors = FALSE)
+check_one <- function(g) {
+  fam <- get(g$fam, mode = "function")()
+  m <- sample(c(60, 150, 400), 1); K <- sample(2:8, 1)
+  d <- make_data(m, K, g$fam, seed = 1000 + as.integer(rownames(g)))
+  f <- y ~ trt + t + x
+  sites <- split(d, d$site)
+  out <- c(geepack_beta = NA, geepack_se = NA, geepack_alpha = NA,
+           geeM_beta = NA, geeM_se = NA, geeM_alpha = NA,
+           MD = NA, KC = NA, FG = NA, LZ = NA)
+  fit0 <- fedgee(sites, f, "id", fam, g$corstr, df_adjust = FALSE, tol = 1e-12)
+  fit1 <- fedgee(sites, f, "id", fam, g$corstr, df_adjust = TRUE,  tol = 1e-12)
+  stopifnot(fit0$converged, fit1$converged)
+  if (g$corstr != "ar1") {                      # geepack: N and pairs
+    gp <- geeglm(f, id = id, data = d, family = fam, corstr = g$corstr,
+                 control = geese.control(epsilon = 1e-12, maxit = 200))
+    out["geepack_beta"] <- max(abs(coef(gp) - fit0$coefficients))
+    out["geepack_se"]   <- max(abs(sqrt(diag(gp$geese$vbeta)) - fit0$se[, "LZ"]))
+    if (g$corstr == "exchangeable")
+      out["geepack_alpha"] <- abs(gp$geese$alpha - fit0$alpha)
+  }
+  gm <- geem(f, id = id, data = d, family = fam, corstr = g$corstr,
+             tol = 1e-12, maxit = 200)             # geeM: N - p and pairs - p
+  out["geeM_beta"] <- max(abs(coef(gm) - fit1$coefficients))
+  out["geeM_se"]   <- max(abs(sqrt(diag(as.matrix(gm$var))) - fit1$se[, "LZ"]))
+  if (g$corstr != "independence") out["geeM_alpha"] <- abs(gm$alpha - fit1$alpha)
+  ref <- ref_sandwich(d, f, "id", fam, g$corstr, fit0$coefficients,
+                      ifelse(is.na(fit0$alpha), 0, fit0$alpha))
+  out[c("LZ", "MD", "KC", "FG")] <-
+    apply(abs(ref - fit0$se[, c("LZ", "MD", "KC", "FG")]), 2, max)
+  out
+}
+set.seed(20261208)
+chk <- t(sapply(seq_len(nrow(grid)), function(i) check_one(grid[i, ])))
+chk <- cbind(grid, chk)
+agree <- aggregate(chk[, -(1:3)], chk[c("fam", "corstr")],
+                   function(x) if (all(is.na(x))) NA else max(x, na.rm = TRUE))
+agree <- agree[order(agree$corstr, agree$fam), ]
+write.csv(agree, "../results/check_agreement.csv", row.names = FALSE)
+knitr::kable(agree, digits = 12, format.args = list(scientific = TRUE),
+             caption = paste("Largest absolute difference between the federated",
+               "fit and each reference over 20 random data sets per row",
+               "(60 to 400 clusters of 1 to 6 observations, split over 2 to 8",
+               "sites). Columns LZ to FG: standard errors against the direct",
+               "n_i x n_i implementation."))
+stopifnot(max(as.matrix(agree[, -(1:2)]), na.rm = TRUE) < 1e-6)
+```
+
+The federated result does not depend on how the clusters are divided among
+sites. The same data split into one, three and thirty sites:
+
+```{r check-partition, purl = FALSE}
+d <- make_data(300, 3, "binomial", seed = 7)
+fits <- lapply(c(1, 3, 30), function(K) {
+  set.seed(K); site <- sample(seq_len(K), 300, replace = TRUE)
+  fedgee(split(d, site[d$id]), y ~ trt + t + x, "id", binomial(),
+         "exchangeable", tol = 1e-12)
+})
+part <- sapply(fits[-1], function(f)
+  c(beta = max(abs(f$coefficients - fits[[1]]$coefficients)),
+    se_LZ = max(abs(f$se[, "LZ"] - fits[[1]]$se[, "LZ"])),
+    se_MD = max(abs(f$se[, "MD"] - fits[[1]]$se[, "MD"])),
+    alpha = abs(f$alpha - fits[[1]]$alpha)))
+colnames(part) <- c("3 sites vs 1", "30 sites vs 1")
+write.csv(part, "../results/check_partition.csv")
+knitr::kable(part, digits = 16, format.args = list(scientific = TRUE))
+stopifnot(max(part) < 1e-9)
+```
+
+When every site is one cluster, the coordinator already holds what the
+sandwich estimators need: the score and the bread of each site at the solution,
+from the last iteration. The estimators computed from those replies alone are
+compared with the ones returned by the final round.
+
+```{r check-site-cluster, purl = FALSE}
+set.seed(3)
+d <- data.frame(site = rep(1:9, times = c(40, 60, 80, 100, 120, 140, 160, 180, 200)))
+d$x <- rnorm(nrow(d)); d$w <- as.integer(d$site %% 2 == 0)
+d$y <- rbinom(nrow(d), 1, plogis(-0.5 + 0.4 * d$x + 0.3 * d$w + rnorm(9, sd = 0.4)[d$site]))
+last_round <- sapply(c("independence", "exchangeable"), function(cs) {
+  fit <- fedgee(split(d, d$site), y ~ x + w, "site", binomial(), cs,
+                tol = 1e-12, keep = TRUE)
+  last <- fit$messages$rounds[[length(fit$messages$rounds)]]$replies
+  Binv <- solve(fg_sum(last, "B")); p <- fit$p
+  R <- chol(Binv); Ri <- backsolve(R, diag(p))
+  meat <- function(type) Reduce(`+`, lapply(last, function(z) {
+    u <- switch(type,
+      LZ = z$U,
+      MD = solve(diag(p) - z$B %*% Binv, z$U),
+      KC = { ev <- eigen(R %*% z$B %*% t(R), symmetric = TRUE)
+             Ri %*% (ev$vectors %*% ((1 - ev$values)^(-1 / 2) *
+                                      crossprod(ev$vectors, R %*% z$U))) },
+      FG = z$U / sqrt(1 - pmin(0.75, diag(z$B %*% Binv))))
+    tcrossprod(as.numeric(u))
+  }))
+  sapply(c("LZ", "MD", "KC", "FG"), function(v)
+    max(abs(sqrt(diag(Binv %*% meat(v) %*% Binv)) - fit$se[, v])))
+})
+write.csv(last_round, "../results/check_site_cluster.csv")
+knitr::kable(last_round, digits = 14, format.args = list(scientific = TRUE),
+  caption = paste("Site as cluster (nine sites): largest absolute difference",
+                  "between standard errors computed by the coordinator from the",
+                  "replies of the last iteration and those of the final round."))
+stopifnot(max(last_round) < 1e-8)
+```
+
+An external check uses the package `geesmv`, if it is installed, for the
+Mancl–DeRouen and Fay–Graubard estimators. `geesmv` calls `gee::gee()`, whose
+convergence tolerance is $10^{-3}$ and cannot be changed, so the agreement is
+limited by that solver, not by the formulas. Its Kauermann–Carroll routine is
+not used as a reference: it takes the eigen-decomposition of the matrix
+$\mathbf{I} - \mathbf{H}_{ii}$ as if that matrix were symmetric, which it is not
+unless the working covariance is proportional to the identity; the direct
+implementation above, which works with the symmetric form
+$\mathbf{V}_i^{-1/2}\mathbf{D}_i\mathbf{B}^{-1}\mathbf{D}_i^\top\mathbf{V}_i^{-1/2}$,
+is the reference for that estimator.
+
+```{r check-geesmv, purl = FALSE}
+if (requireNamespace("geesmv", quietly = TRUE)) {
+  d <- make_data(60, 3, "binomial", seed = 11)
+  d <- d[order(d$id), ]
+  f <- y ~ trt + t + x
+  fit <- fedgee(split(d, d$site), f, "id", binomial(), "exchangeable",
+                df_adjust = TRUE, tol = 1e-12)
+  quiet <- function(expr) { utils::capture.output(v <- suppressMessages(expr)); v }
+  ext <- cbind(
+    MD = sqrt(quiet(geesmv::GEE.var.md(f, id = "id", family = binomial, d,
+                                       corstr = "exchangeable"))$cov.beta),
+    FG = sqrt(quiet(geesmv::GEE.var.fg(f, id = "id", family = binomial, d,
+                                       corstr = "exchangeable"))$cov.beta))
+  rel <- abs(ext / fit$se[, c("MD", "FG")] - 1)
+  write.csv(rel, "../results/check_geesmv.csv")
+  print(knitr::kable(rel, digits = 9, caption = paste("Relative difference of",
+    "standard errors, geesmv against the federated fit")))
+  stopifnot(max(rel) < 1e-4)
+} else cat("geesmv not installed: check skipped\n")
+```
+
+```{r session, purl = FALSE}
+sessionInfo()
+```
